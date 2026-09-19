@@ -330,13 +330,10 @@ pub async fn run(args: GateArgs) -> Result<i32> {
             }
         } else {
             // Reached only via explicit --lockfile / specs that resolved to
-            // nothing gateable (all entries filtered: git/file/workspace refs,
-            // etc.). Surface it loudly; discovery-found-nothing already errored.
-            eprintln!(
-                "pkgradar: nothing to gate — every entry was filtered (git/file/workspace \
-                 refs or non-registry sources). Coverage is effectively zero; check the \
-                 lockfile path(s) above."
-            );
+            // nothing gateable: either every entry was allowlisted in
+            // .pkgradar.yml, or all were filtered (git/file/workspace refs,
+            // etc.). Say which; discovery-found-nothing already errored.
+            eprintln!("pkgradar: {}", nothing_to_gate_message(total_allowlisted));
         }
         return Ok(0);
     }
@@ -373,6 +370,7 @@ pub async fn run(args: GateArgs) -> Result<i32> {
     // (every new dep skipped on quota) goes by silently.
     let mut combined_quota_exhausted: u64 = 0;
     let mut combined_notice: Option<String> = None;
+    let mut combined_skipped_via_allowlist: Vec<String> = Vec::new();
     for (ecosystem, bucket) in &buckets {
         if bucket.specs.is_empty() {
             continue;
@@ -435,9 +433,15 @@ pub async fn run(args: GateArgs) -> Result<i32> {
             }
             last_fail_on = response.fail_on.clone();
             combined_quota_exhausted += response.quota_exhausted.unwrap_or(0);
-            if combined_notice.is_none() {
+            // Keep the first NON-quota notice verbatim (e.g. "<eco> support is
+            // in progress"). The quota notice is NOT copied: the server
+            // templates it per 25-spec batch ("10 not scanned"), so echoing
+            // the first one under a summed quota_exhausted of 115 lied. It is
+            // rebuilt from the summed count when building `merged` below.
+            if combined_notice.is_none() && response.quota_exhausted.unwrap_or(0) == 0 {
                 combined_notice = response.notice.clone();
             }
+            combined_skipped_via_allowlist.extend(response.skipped_via_allowlist);
             // Tag each report with its ecosystem if the server didn't (for
             // older API versions that didn't echo the field back).
             for mut r in response.reports {
@@ -512,7 +516,12 @@ pub async fn run(args: GateArgs) -> Result<i32> {
         } else {
             None
         },
-        notice: combined_notice,
+        notice: if combined_quota_exhausted > 0 {
+            Some(quota_notice(combined_quota_exhausted))
+        } else {
+            combined_notice
+        },
+        skipped_via_allowlist: combined_skipped_via_allowlist,
     };
 
     match args.common.format.as_str() {
@@ -565,6 +574,7 @@ fn render_json(response: &GateResponse, waived: &[WaivedItem]) -> Value {
         "quota_exhausted": response.quota_exhausted.unwrap_or(0),
         "unscanned": unscanned_report_count(response),
         "notice": response.notice,
+        "skipped_via_allowlist": response.skipped_via_allowlist,
     })
 }
 
@@ -683,13 +693,81 @@ fn has_coverage_gap(response: &GateResponse) -> bool {
     response.quota_exhausted.unwrap_or(0) > 0 || unscanned_report_count(response) > 0
 }
 
-/// Emit the LOUD quota/scanner coverage-gap warning, mirroring the fail-open
-/// warning style: a GitHub `::warning::` line on stdout and a `pkgradar:
-/// WARNING …` line on stderr, plus the server `notice` verbatim if present.
-/// Returns true if it printed (i.e. there was a gap), so the caller can branch.
-fn warn_coverage_gap(response: &GateResponse) -> bool {
+/// `risk` values the server uses for "we could not analyze this": quota
+/// exhausted / incomplete coverage (`unscanned`) or a scanner failure (`error`).
+fn is_unscanned_risk(risk: &str) -> bool {
+    matches!(risk, "unscanned" | "error")
+}
+
+/// The CLI's own quota notice, built from the count SUMMED across every batch.
+/// The server templates its `notice` per request (25-spec batches), so echoing
+/// the first batch's text next to a summed `quota_exhausted` contradicted itself.
+fn quota_notice(n: u64) -> String {
+    format!(
+        "{n} new dependency(ies) were not scanned because your monthly scan quota is \
+         exhausted — upgrade to gate them. Already-known dependencies were still checked \
+         from cache."
+    )
+}
+
+/// Why an explicit --lockfile / specs run ended with zero specs to send. The CLI
+/// only knows about its OWN filters here: the local `.pkgradar.yml` allowlist
+/// (counted) versus the lockfile parser's non-registry skips (not counted, and
+/// the only other way to arrive at zero).
+fn nothing_to_gate_message(allowlisted: usize) -> String {
+    if allowlisted > 0 {
+        format!(
+            "nothing to gate — all {allowlisted} entry(ies) were allowlisted by \
+             `allowlist:` in .pkgradar.yml (skipped, never scanned). If that's \
+             unexpected, review the allowlist; a `waivers:` entry still scans and reports."
+        )
+    } else {
+        "nothing to gate — every entry was filtered (git/file/workspace refs or \
+         non-registry sources). Coverage is effectively zero; check the lockfile \
+         path(s) above."
+            .to_string()
+    }
+}
+
+/// Which coverage story the renderer must tell. Pure so it is unit-testable;
+/// the contradiction this fixes was "gate is GREEN but coverage is PARTIAL"
+/// printed directly above "PkgRadar FAILED: N package(s) blocked" when a strict
+/// workspace coverage policy blocked the unscanned specs.
+#[derive(Debug, PartialEq, Eq)]
+enum CoverageGap {
+    None,
+    /// Gate GREEN but `n` package(s) were never scanned (quota exhausted /
+    /// scanner error under a fail-open coverage policy).
+    PartialGreen {
+        n: u64,
+    },
+    /// Gate RED on real findings AND `n` further package(s) went unscanned.
+    PartialRed {
+        n: u64,
+    },
+    /// Gate RED *because* `unscanned` package(s) could not be scanned (strict
+    /// coverage policy). `verdict_blocks` = blocks on actual findings, if any.
+    BlockedUnscanned {
+        unscanned: usize,
+        verdict_blocks: usize,
+    },
+}
+
+fn coverage_gap(response: &GateResponse) -> CoverageGap {
+    let unscanned_blocks = response
+        .blocked
+        .iter()
+        .filter(|b| is_unscanned_risk(&b.risk))
+        .count();
+    let verdict_blocks = response.blocked.len() - unscanned_blocks;
+    if !response.allowed && unscanned_blocks > 0 {
+        return CoverageGap::BlockedUnscanned {
+            unscanned: unscanned_blocks,
+            verdict_blocks,
+        };
+    }
     if !has_coverage_gap(response) {
-        return false;
+        return CoverageGap::None;
     }
     // Prefer the server's authoritative quota count; fall back to the number of
     // unscanned/errored reports so a pure scanner-error gap is still counted.
@@ -697,21 +775,111 @@ fn warn_coverage_gap(response: &GateResponse) -> bool {
         .quota_exhausted
         .unwrap_or(0)
         .max(unscanned_report_count(response) as u64);
-    println!(
-        "::warning::PkgRadar scanned NOTHING new for {n} package(s) (scan quota exhausted / \
-         scanner error): the gate is GREEN but coverage is PARTIAL. Upgrade your plan or wait \
-         for the quota reset to gate these."
-    );
-    eprintln!(
-        "pkgradar: WARNING — {n} package(s) NOT scanned (quota exhausted / scanner error); \
-         coverage is partial. Upgrade your plan or wait for quota reset."
-    );
-    if let Some(notice) = response.notice.as_deref() {
-        if !notice.is_empty() {
-            eprintln!("pkgradar: {notice}");
+    if response.allowed {
+        CoverageGap::PartialGreen { n }
+    } else {
+        CoverageGap::PartialRed { n }
+    }
+}
+
+/// Render a coverage gap as `(github_annotation_for_stdout, plain_line_for_stderr)`.
+/// GitHub Actions lifts `::warning::` / `::error::` lines into the run summary so
+/// a partial or policy-blocked result can never hide behind the check status.
+fn coverage_gap_lines(gap: &CoverageGap, fail_on: &str) -> Option<(String, String)> {
+    match gap {
+        CoverageGap::None => None,
+        CoverageGap::PartialGreen { n } => Some((
+            format!(
+                "::warning::PkgRadar scanned NOTHING new for {n} package(s) (scan quota \
+                 exhausted / scanner error): the gate is GREEN but coverage is PARTIAL. \
+                 Upgrade your plan or wait for the quota reset to gate these."
+            ),
+            format!(
+                "pkgradar: WARNING — {n} package(s) NOT scanned (quota exhausted / scanner \
+                 error); coverage is partial. Upgrade your plan or wait for quota reset."
+            ),
+        )),
+        CoverageGap::PartialRed { n } => Some((
+            format!(
+                "::warning::PkgRadar: {n} package(s) were NOT scanned (scan quota exhausted / \
+                 scanner error) — coverage is PARTIAL on top of the blocking findings below. \
+                 Upgrade your plan or wait for the quota reset to gate these."
+            ),
+            format!(
+                "pkgradar: WARNING — {n} package(s) NOT scanned (quota exhausted / scanner \
+                 error); coverage is partial."
+            ),
+        )),
+        CoverageGap::BlockedUnscanned {
+            unscanned,
+            verdict_blocks,
+        } => {
+            let also = if *verdict_blocks > 0 {
+                format!(
+                    " {verdict_blocks} further package(s) are blocked on findings at or \
+                     above `{fail_on}` — see BLOCK rows."
+                )
+            } else {
+                String::new()
+            };
+            Some((
+                format!(
+                    "::error::PkgRadar: build FAILED because {unscanned} new dependency(ies) \
+                     could not be scanned (scan quota exhausted / scanner error) under your \
+                     workspace coverage policy (strict: incomplete coverage blocks). Enable \
+                     'Allow checks with incomplete coverage' in \
+                     https://pkgradar.com/dashboard/settings, raise your quota, or upgrade \
+                     your plan to gate them.{also}"
+                ),
+                format!(
+                    "pkgradar: FAILED — {unscanned} package(s) could not be scanned and your \
+                     workspace coverage policy is strict (incomplete coverage blocks). Enable \
+                     'Allow checks with incomplete coverage' in /dashboard/settings, raise your \
+                     quota, or upgrade.{also}"
+                ),
+            ))
         }
     }
-    true
+}
+
+/// The single verdict line. Distinguishes blocks on findings from blocks on
+/// unscanned specs so "FAILED: 115 blocked at or above `high`" is never printed
+/// for a run whose only problem was quota.
+fn verdict_line(response: &GateResponse) -> String {
+    let total = response.reports.len();
+    let fail_on = response.fail_on.as_str();
+    let server_allowlisted = response.skipped_via_allowlist.len();
+    if response.allowed {
+        if total == 0 && server_allowlisted > 0 {
+            return format!(
+                "PkgRadar passed: nothing to scan — all {server_allowlisted} package(s) were \
+                 skipped via the workspace allowlist (server-side)."
+            );
+        }
+        return format!("PkgRadar passed: 0 packages at or above `{fail_on}` ({total} scanned).");
+    }
+    let unscanned = response
+        .blocked
+        .iter()
+        .filter(|b| is_unscanned_risk(&b.risk))
+        .count();
+    let verdict = response.blocked.len() - unscanned;
+    match (verdict, unscanned) {
+        (v, 0) => format!(
+            "PkgRadar FAILED: {v} package(s) blocked at or above `{fail_on}` (of {total} \
+             scanned). See BLOCK rows above."
+        ),
+        (0, u) => format!(
+            "PkgRadar FAILED: {u} package(s) blocked because they could NOT be scanned \
+             (workspace coverage policy: strict) — no findings at or above `{fail_on}` among \
+             the {total} checked. See the coverage error above."
+        ),
+        (v, u) => format!(
+            "PkgRadar FAILED: {v} package(s) blocked at or above `{fail_on}` + {u} blocked as \
+             unscanned (workspace coverage policy: strict) (of {total} checked). See BLOCK \
+             rows above."
+        ),
+    }
 }
 
 /// Summary-first output: a header (counts, risk breakdown, advisories), then
@@ -783,8 +951,20 @@ fn render_text(
              not blocking (use --fail-on-cve to gate on them)"
         );
     }
-    if allowlisted > 0 {
-        println!("  allowlisted: {allowlisted} skipped");
+    let server_allowlisted = response.skipped_via_allowlist.len();
+    if allowlisted > 0 || server_allowlisted > 0 {
+        let mut via: Vec<String> = Vec::new();
+        if allowlisted > 0 {
+            via.push(format!("{allowlisted} via .pkgradar.yml"));
+        }
+        if server_allowlisted > 0 {
+            via.push(format!("{server_allowlisted} via workspace allowlist"));
+        }
+        println!(
+            "  allowlisted: {} skipped ({})",
+            allowlisted + server_allowlisted,
+            via.join(", ")
+        );
     }
     if !waived.is_empty() {
         println!(
@@ -889,27 +1069,26 @@ fn render_text(
         println!("WAIVE [{:<4}] {:<48} {meta}", w.eco, w.item.target);
     }
 
-    // --- coverage-gap warning: quota exhausted / scanner error means the gate
-    // may be GREEN having scanned NOTHING new. Surface it loudly (GitHub
-    // ::warning:: + stderr) so a partial result can't hide behind a pass.
-    warn_coverage_gap(response);
+    // --- coverage gap: quota exhausted / scanner error. Branches on `allowed`:
+    // a green gate that scanned nothing new gets the PARTIAL warning; a gate
+    // the server BLOCKED for incomplete coverage (strict policy) gets an
+    // actionable ::error:: instead — never "the gate is GREEN" above "FAILED".
+    if let Some((annotation, plain)) =
+        coverage_gap_lines(&coverage_gap(response), &response.fail_on)
+    {
+        println!("{annotation}");
+        eprintln!("{plain}");
+        if let Some(notice) = response.notice.as_deref() {
+            if !notice.is_empty() {
+                eprintln!("pkgradar: {notice}");
+            }
+        }
+    }
 
     // --- verdict: one unambiguous line, on stdout so it always orders
     // after the summary/rows (mixing with stderr races under CI buffering).
     println!();
-    if response.allowed {
-        println!(
-            "PkgRadar passed: 0 packages at or above `{fail_on}` ({total} scanned).",
-            fail_on = response.fail_on,
-        );
-    } else {
-        println!(
-            "PkgRadar FAILED: {n} package(s) blocked at or above `{fail_on}` (of {total} scanned). \
-             See BLOCK rows above.",
-            n = response.blocked.len(),
-            fail_on = response.fail_on,
-        );
-    }
+    println!("{}", verdict_line(response));
 }
 
 #[cfg(test)]
@@ -946,7 +1125,162 @@ mod tests {
             reports: Vec::new(),
             quota_exhausted: None,
             notice: None,
+            skipped_via_allowlist: Vec::new(),
         }
+    }
+
+    fn unscanned_block(target: &str, risk: &str) -> BlockedItem {
+        BlockedItem {
+            target: target.to_string(),
+            risk: risk.to_string(),
+            score: None,
+            summary: Some("scan quota exhausted; new dependency could not be scanned".into()),
+        }
+    }
+
+    #[test]
+    fn quota_notice_uses_summed_count_not_first_batch() {
+        // 5 batches × 23 quota-exhausted each: the server's per-batch notice
+        // says "23"; ours must say 115.
+        let n = quota_notice(115);
+        assert!(n.starts_with("115 new dependency(ies)"), "{n}");
+        assert!(!n.contains("23 "));
+    }
+
+    #[test]
+    fn nothing_to_gate_names_allowlist_when_that_is_why() {
+        let m = nothing_to_gate_message(4);
+        assert!(m.contains("all 4 entry(ies) were allowlisted"), "{m}");
+        assert!(!m.contains("git/file/workspace"), "{m}");
+        let f = nothing_to_gate_message(0);
+        assert!(f.contains("git/file/workspace"), "{f}");
+        assert!(!f.contains("allowlisted"), "{f}");
+    }
+
+    #[test]
+    fn green_gate_with_quota_gap_is_partial_green() {
+        let mut r = empty_response();
+        r.quota_exhausted = Some(7);
+        r.reports = vec![serde_json::json!({ "target": "a@1", "risk": "unscanned" })];
+        assert_eq!(coverage_gap(&r), CoverageGap::PartialGreen { n: 7 });
+        let (ann, plain) = coverage_gap_lines(&coverage_gap(&r), "high").unwrap();
+        assert!(ann.starts_with("::warning::"), "{ann}");
+        assert!(ann.contains("gate is GREEN"), "{ann}");
+        assert!(plain.contains("7 package(s) NOT scanned"), "{plain}");
+        assert!(verdict_line(&r).starts_with("PkgRadar passed"));
+    }
+
+    #[test]
+    fn strict_policy_block_on_unscanned_is_an_actionable_error_not_green() {
+        // The contradiction: server blocked (allowed:false) purely because
+        // quota-exhausted specs could not be scanned under a strict policy.
+        let mut r = empty_response();
+        r.allowed = false;
+        r.quota_exhausted = Some(2);
+        r.blocked = vec![
+            unscanned_block("a@1", "unscanned"),
+            unscanned_block("b@2", "error"),
+        ];
+        r.reports = vec![
+            serde_json::json!({ "target": "a@1", "risk": "unscanned" }),
+            serde_json::json!({ "target": "b@2", "risk": "error" }),
+            serde_json::json!({ "target": "c@3", "risk": "low" }),
+        ];
+        assert_eq!(
+            coverage_gap(&r),
+            CoverageGap::BlockedUnscanned {
+                unscanned: 2,
+                verdict_blocks: 0
+            }
+        );
+        let (ann, plain) = coverage_gap_lines(&coverage_gap(&r), "high").unwrap();
+        assert!(ann.starts_with("::error::"), "{ann}");
+        assert!(!ann.contains("GREEN"), "{ann}");
+        assert!(
+            ann.contains("build FAILED because 2 new dependency(ies) could not be scanned"),
+            "{ann}"
+        );
+        assert!(
+            ann.contains("Allow checks with incomplete coverage"),
+            "{ann}"
+        );
+        assert!(plain.contains("coverage policy is strict"), "{plain}");
+        let v = verdict_line(&r);
+        assert!(
+            v.contains("2 package(s) blocked because they could NOT be scanned"),
+            "{v}"
+        );
+        assert!(!v.contains("2 package(s) blocked at or above"), "{v}");
+    }
+
+    #[test]
+    fn mixed_verdict_and_unscanned_blocks_are_split_in_verdict() {
+        let mut r = empty_response();
+        r.allowed = false;
+        r.blocked = vec![bi("evil@1.0.0"), unscanned_block("a@1", "unscanned")];
+        r.reports = vec![
+            serde_json::json!({ "target": "evil@1.0.0", "risk": "high" }),
+            serde_json::json!({ "target": "a@1", "risk": "unscanned" }),
+        ];
+        assert_eq!(
+            coverage_gap(&r),
+            CoverageGap::BlockedUnscanned {
+                unscanned: 1,
+                verdict_blocks: 1
+            }
+        );
+        let (ann, _) = coverage_gap_lines(&coverage_gap(&r), "high").unwrap();
+        assert!(
+            ann.contains("1 further package(s) are blocked on findings"),
+            "{ann}"
+        );
+        let v = verdict_line(&r);
+        assert!(
+            v.contains("1 package(s) blocked at or above `high` + 1 blocked as unscanned"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn red_gate_on_findings_with_fail_open_gap_never_says_green() {
+        // Blocked on a real finding; a separate quota gap exists but did NOT
+        // block (fail-open policy). Warn about partial coverage, no "GREEN".
+        let mut r = empty_response();
+        r.allowed = false;
+        r.quota_exhausted = Some(3);
+        r.blocked = vec![bi("evil@1.0.0")];
+        r.reports = vec![serde_json::json!({ "target": "evil@1.0.0", "risk": "high" })];
+        assert_eq!(coverage_gap(&r), CoverageGap::PartialRed { n: 3 });
+        let (ann, _) = coverage_gap_lines(&coverage_gap(&r), "high").unwrap();
+        assert!(ann.starts_with("::warning::"), "{ann}");
+        assert!(!ann.contains("GREEN"), "{ann}");
+        assert!(verdict_line(&r).contains("1 package(s) blocked at or above `high` (of 1 scanned)"));
+    }
+
+    #[test]
+    fn clean_gate_has_no_gap_lines() {
+        let mut r = empty_response();
+        r.reports = vec![serde_json::json!({ "target": "fine@3.0.0", "risk": "low" })];
+        assert_eq!(coverage_gap(&r), CoverageGap::None);
+        assert!(coverage_gap_lines(&coverage_gap(&r), "high").is_none());
+    }
+
+    #[test]
+    fn all_server_allowlisted_reads_as_allowlisted_not_zero_scanned() {
+        let mut r = empty_response();
+        r.skipped_via_allowlist = vec!["a@1".into(), "b@2".into()];
+        let v = verdict_line(&r);
+        assert!(
+            v.contains("all 2 package(s) were skipped via the workspace allowlist"),
+            "{v}"
+        );
+        assert_eq!(
+            render_json(&r, &[])["skipped_via_allowlist"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

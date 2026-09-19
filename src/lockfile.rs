@@ -567,13 +567,10 @@ fn parse_requirements_line(line: &str) -> Option<LockfileEntry> {
     };
     // Find the operator. We require `==` (or `===` for PEP 440 arbitrary
     // equality) so we know we have a pinned version.
-    let (op_idx, op_len) = if let Some(idx) = line.find("===") {
-        (idx, 3)
-    } else if let Some(idx) = line.find("==") {
-        (idx, 2)
-    } else {
-        return None;
-    };
+    let (op_idx, op_len) = line
+        .find("===")
+        .map(|idx| (idx, 3))
+        .or_else(|| line.find("==").map(|idx| (idx, 2)))?;
     let name_part = line[..op_idx].trim();
     let version_part = line[op_idx + op_len..].trim();
     if name_part.is_empty() || version_part.is_empty() {

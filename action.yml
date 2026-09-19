@@ -84,54 +84,124 @@ runs:
 
         VERSION="$INPUT_VERSION"
         REPO='PkgRadar/pkgradar-cli'
+        PLATFORM="$(uname -s)-$(uname -m)"
 
-        # Resolve `latest` to a concrete tag so the download URL is stable.
-        if [ "$VERSION" = "latest" ] || [ -z "$VERSION" ]; then
-          VERSION=$(
-            curl -sSfL "https://api.github.com/repos/${REPO}/releases/latest" \
-              | grep '"tag_name"' | head -1 \
-              | sed -E 's/.*"tag_name": "([^"]+)".*/\1/' \
-              || true
-          )
-        fi
-
-        # Map runner platform to release asset name.
-        ASSET=""
-        case "$(uname -s)-$(uname -m)" in
-          Linux-x86_64)  ASSET="pkgradar-x86_64-unknown-linux-gnu.tar.gz" ;;
-          Linux-aarch64) ASSET="pkgradar-aarch64-unknown-linux-gnu.tar.gz" ;;
-          Darwin-x86_64) ASSET="pkgradar-x86_64-apple-darwin.tar.gz" ;;
-          Darwin-arm64)  ASSET="pkgradar-aarch64-apple-darwin.tar.gz" ;;
+        # Map runner platform to an ORDERED list of release assets. Linux
+        # prefers the STATIC musl build (no glibc dependency — runs on any
+        # distro/version, including `container:` jobs on Alpine or older
+        # Debian/Ubuntu) and falls back to the glibc build. macOS has one
+        # asset per arch.
+        case "$PLATFORM" in
+          Linux-x86_64)  ASSETS="pkgradar-x86_64-unknown-linux-musl.tar.gz pkgradar-x86_64-unknown-linux-gnu.tar.gz" ;;
+          Linux-aarch64) ASSETS="pkgradar-aarch64-unknown-linux-musl.tar.gz pkgradar-aarch64-unknown-linux-gnu.tar.gz" ;;
+          Darwin-x86_64) ASSETS="pkgradar-x86_64-apple-darwin.tar.gz" ;;
+          Darwin-arm64)  ASSETS="pkgradar-aarch64-apple-darwin.tar.gz" ;;
+          *)             ASSETS="" ;;
         esac
 
-        installed=0
-        if [ -n "$VERSION" ] && [ -n "$ASSET" ]; then
-          DL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
-          echo "Trying prebuilt: $DL"
-          if curl -sSfL "$DL" -o /tmp/pkgradar.tgz; then
-            tar -xzf /tmp/pkgradar.tgz -C /tmp
-            sudo install -m 0755 /tmp/pkgradar /usr/local/bin/pkgradar
-            rm -f /tmp/pkgradar.tgz /tmp/pkgradar
-            installed=1
+        # Resolve the download URL WITHOUT api.github.com. The REST endpoint is
+        # rate-limited per IP (60/hr unauthenticated) and 403s on busy shared
+        # runners — which used to leave VERSION empty and silently drop us
+        # into a multi-minute `cargo install`. github.com serves
+        # `/releases/latest/download/<asset>` as a plain redirect: no API, no
+        # rate limit. A pinned `version:` downloads its tag directly.
+        asset_url() {
+          if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+            echo "https://github.com/${REPO}/releases/latest/download/$1"
+          else
+            echo "https://github.com/${REPO}/releases/download/${VERSION}/$1"
           fi
-        fi
+        }
+        file_sha256() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            shasum -a 256 "$1" | awk '{print $1}'
+          fi
+        }
+
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+        installed=0
+        for ASSET in $ASSETS; do
+          DL="$(asset_url "$ASSET")"
+          echo "Downloading ${DL}"
+          if ! curl -sSfL --retry 3 --retry-delay 2 "$DL" -o "$TMP/pkgradar.tgz"; then
+            echo "  ${ASSET} not available for ${VERSION:-latest}; trying next candidate"
+            continue
+          fi
+
+          # Every release attaches `<asset minus .tar.gz>.sha256` ("<hash>  <file>").
+          # Verify when it exists; a MISMATCH is a hard failure (we never fall
+          # through to another binary after a bad hash). Only a missing
+          # checksum file (pre-checksum release pinned via `version:`) is
+          # tolerated, and loudly.
+          SUMFILE="${ASSET%.tar.gz}.sha256"
+          if curl -sSfL --retry 3 --retry-delay 2 "$(asset_url "$SUMFILE")" -o "$TMP/pkgradar.sha256" 2>/dev/null; then
+            EXPECTED="$(awk 'NR==1{print $1}' "$TMP/pkgradar.sha256")"
+            ACTUAL="$(file_sha256 "$TMP/pkgradar.tgz")"
+            if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+              echo "::error::PkgRadar installer: sha256 MISMATCH for ${ASSET} (expected ${EXPECTED:-<empty>}, got ${ACTUAL}). Refusing to install."
+              exit 3
+            fi
+            echo "  sha256 verified (${ACTUAL})"
+          else
+            echo "::notice::PkgRadar installer: no ${SUMFILE} published for ${VERSION:-latest}; skipping checksum verification."
+          fi
+
+          tar -xzf "$TMP/pkgradar.tgz" -C "$TMP"
+          # Confirm the binary actually EXECS here before accepting it: a
+          # glibc-version mismatch on the -gnu build fails in the dynamic
+          # loader ("needs GLIBC_2.xx"), not at download time.
+          if ! "$TMP/pkgradar" version >/dev/null 2>&1; then
+            echo "  ${ASSET} won't run on ${PLATFORM} (libc/arch mismatch); trying next candidate"
+            rm -f "$TMP/pkgradar" "$TMP/pkgradar.tgz" "$TMP/pkgradar.sha256"
+            continue
+          fi
+
+          DEST=/usr/local/bin
+          if [ -w "$DEST" ]; then
+            install -m 0755 "$TMP/pkgradar" "$DEST/pkgradar"
+          elif command -v sudo >/dev/null 2>&1; then
+            sudo install -m 0755 "$TMP/pkgradar" "$DEST/pkgradar"
+          else
+            # Unprivileged container without sudo: fall back to a user-local
+            # bin dir and publish it to PATH for the following steps.
+            DEST="$HOME/.local/bin"
+            mkdir -p "$DEST"
+            install -m 0755 "$TMP/pkgradar" "$DEST/pkgradar"
+            echo "$DEST" >> "$GITHUB_PATH"
+            export PATH="$DEST:$PATH"
+          fi
+          echo "Installed ${ASSET} (${VERSION:-latest}) to ${DEST}/pkgradar"
+          installed=1
+          break
+        done
 
         if [ $installed -eq 0 ]; then
-          echo "Prebuilt not available; falling back to cargo install"
+          # Last resort. This is MINUTES (full Rust build) instead of ~5 s, so
+          # it must never happen silently: a ::warning:: shows in the run
+          # summary so the slow step is diagnosable.
+          echo "::warning::PkgRadar installer: no prebuilt binary ran on ${PLATFORM} for version '${VERSION:-latest}' — falling back to 'cargo install' (slow; several minutes). Check the platform/version inputs or open an issue at https://github.com/${REPO}/issues."
           if ! command -v cargo >/dev/null 2>&1; then
-            echo "::error::No prebuilt binary for this platform and cargo isn't installed."
+            echo "::error::PkgRadar installer: no prebuilt binary for ${PLATFORM} and cargo isn't installed. Supported prebuilt platforms: Linux x86_64/aarch64 (musl + glibc), macOS x86_64/arm64."
             exit 3
           fi
-          if cargo install --git "https://github.com/${REPO}" pkgradar --locked; then
-            installed=1
-          elif [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
-            cargo install pkgradar --locked
+          if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+            cargo install pkgradar --locked \
+              || cargo install --git "https://github.com/${REPO}" pkgradar --locked
           else
-            cargo install pkgradar --version "$VERSION" --locked
+            cargo install pkgradar --version "${VERSION#v}" --locked \
+              || cargo install --git "https://github.com/${REPO}" --tag "$VERSION" pkgradar --locked
           fi
+          # cargo puts the binary in ~/.cargo/bin, which is on PATH for the
+          # hosted runners but not necessarily inside `container:` jobs.
+          DEST="$HOME/.cargo/bin"
+          echo "$DEST" >> "$GITHUB_PATH"
+          export PATH="$DEST:$PATH"
         fi
 
-        pkgradar version || echo "pkgradar installed but version subcommand failed"
+        "$DEST/pkgradar" version || echo "pkgradar installed but version subcommand failed"
 
     - name: Gate
       shell: bash

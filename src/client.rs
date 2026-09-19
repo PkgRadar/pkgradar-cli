@@ -51,6 +51,12 @@ pub struct GateResponse {
     /// `quota_exhausted` (top-level `notice` JSON key). Surfaced verbatim.
     #[serde(default)]
     pub notice: Option<String>,
+    /// Specs the SERVER dropped before scanning because the workspace owner
+    /// pre-approved them (dashboard allowlist). Distinct from the local
+    /// `.pkgradar.yml` allowlist, which never leaves the CLI. Surfaced so an
+    /// "all allowlisted" run reads as such rather than as "0 scanned".
+    #[serde(default)]
+    pub skipped_via_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
