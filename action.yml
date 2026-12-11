@@ -77,9 +77,12 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        # Always install our own copy and have the Gate step call it by absolute
+        # path. Reusing whatever `pkgradar` is already on PATH would let an
+        # earlier step in the job (a dependency's postinstall, say) plant a fake
+        # that always exits 0 and silently disable the gate.
         if command -v pkgradar >/dev/null 2>&1; then
-          echo "pkgradar already on PATH: $(pkgradar version 2>/dev/null || echo unknown)"
-          exit 0
+          echo "Ignoring the pkgradar already on PATH ($(command -v pkgradar)); installing a verified copy."
         fi
 
         VERSION="$INPUT_VERSION"
@@ -145,8 +148,13 @@ runs:
               exit 3
             fi
             echo "  sha256 verified (${ACTUAL})"
+          elif [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+            # Every current release publishes checksums, so a missing one for
+            # `latest` means something is wrong: refuse rather than run it.
+            echo "::error::PkgRadar installer: no ${SUMFILE} published for the latest release. Refusing to install an unverified binary."
+            exit 3
           else
-            echo "::notice::PkgRadar installer: no ${SUMFILE} published for ${VERSION:-latest}; skipping checksum verification."
+            echo "::warning::PkgRadar installer: no ${SUMFILE} published for ${VERSION} (a release from before checksums); skipping checksum verification."
           fi
 
           tar -xzf "$TMP/pkgradar.tgz" -C "$TMP"
@@ -202,6 +210,7 @@ runs:
         fi
 
         "$DEST/pkgradar" version || echo "pkgradar installed but version subcommand failed"
+        echo "PKGRADAR_BIN=$DEST/pkgradar" >> "$GITHUB_ENV"
 
     - name: Gate
       shell: bash
@@ -253,4 +262,4 @@ runs:
         if [ -n "$BASELINE" ]; then
           ARGS+=(--baseline "$BASELINE")
         fi
-        pkgradar gate "${ARGS[@]}"
+        "${PKGRADAR_BIN:?pkgradar install step did not record the binary path}" gate "${ARGS[@]}"
